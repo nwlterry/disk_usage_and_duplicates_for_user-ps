@@ -454,6 +454,34 @@ $largestFiles | Select-Object Path, Name, @{N='SizeMB';E={[math]::Round($_.Size/
     Export-Csv -Path "$OutDir\largest-files-$stamp.csv" -NoTypeInformation -Encoding UTF8
 
 $topFolders | Export-Csv -Path "$OutDir\top-folders-$stamp.csv" -NoTypeInformation -Encoding UTF8
+
+# Full folder snapshot for Compare-DiskUsage.ps1. Parent size includes children.
+$allFolders = foreach ($entry in $folderSizes.GetEnumerator()) {
+    $rawPath = [string]$entry.Key
+    $leaf = [System.IO.Path]::GetFileName($rawPath.TrimEnd('\'))
+    if ([string]::IsNullOrEmpty($leaf)) { $leaf = $rawPath }
+    $depth = 0
+    foreach ($scanRoot in $roots) {
+        $rootTrim = $scanRoot.TrimEnd('\')
+        if ($rawPath.StartsWith($scanRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $rest = ''
+            if ($rawPath.Length -gt $rootTrim.Length) { $rest = $rawPath.Substring($rootTrim.Length).Trim('\') }
+            if (-not [string]::IsNullOrEmpty($rest)) { $depth = @($rest -split '\\').Count }
+            break
+        }
+    }
+    $fc = 0
+    if ($folderFileCounts.ContainsKey($rawPath)) { $fc = [int]$folderFileCounts[$rawPath] }
+    [PSCustomObject]@{
+        path         = (Normalize-Path $rawPath)
+        name         = $leaf
+        logicalBytes = [int64]$entry.Value
+        depth        = $depth
+        fileCount    = $fc
+    }
+}
+$allFolders | Export-Csv -Path "$OutDir\folders-$stamp.csv" -NoTypeInformation -Encoding UTF8
+
 $extensionTable | Export-Csv -Path "$OutDir\by-extension-$stamp.csv" -NoTypeInformation -Encoding UTF8
 $ageTable | Export-Csv -Path "$OutDir\by-age-$stamp.csv" -NoTypeInformation -Encoding UTF8
 
