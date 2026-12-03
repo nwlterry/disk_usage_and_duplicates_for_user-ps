@@ -147,65 +147,104 @@ function New-Change([string]$Path, [string]$Name, [int64]$BeforeBytes, [int64]$A
 }
 
 function Get-RootBytes($Map) {
-    $keys = @($Map.Keys)
+    # A folder is a root when its parent path is not also in the snapshot.
+    # One lookup per folder. Do not compare every path with every other path.
     $sum = [int64]0
-    foreach ($key in $keys) {
-        $child = $false
-        foreach ($other in $keys) {
-            if ($other -ne $key -and $key.StartsWith($other + '/')) { $child = $true; break }
-        }
-        if (-not $child) { $sum += [int64]$Map[$key].logicalBytes }
+    foreach ($key in $Map.Keys) {
+        $slash = $key.LastIndexOf('/')
+        if ($slash -gt 0 -and $Map.ContainsKey($key.Substring(0, $slash))) { continue }
+        $sum += [int64]$Map[$key].logicalBytes
     }
     return $sum
 }
 
-function Read-CsvSnapshot([string]$FilePath) {
-    $rows = @(Import-Csv -LiteralPath $FilePath)
-    $map = @{}
+function Find-Column([string[]]$Headers, [string[]]$Names) {
+    for ($i = 0; $i -lt $Headers.Count; $i++) {
+        foreach ($name in $Names) {
+            if ($Headers[$i].Equals($name, [System.StringComparison]::OrdinalIgnoreCase)) { return $i }
+        }
+    }
+    return -1
+}
+
+function Read-CsvSnapshot([string]$FilePath, [string]$DisplayName, [switch]$Quiet) {
+    if ([string]::IsNullOrEmpty($DisplayName)) { $DisplayName = [System.IO.Path]::GetFileName($FilePath) }
+    if (-not $Quiet) { Write-Note ("Reading {0}" -f $DisplayName) }
+    $map = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $kind = 'folder'
     $partial = $false
-    $fileName = [System.IO.Path]::GetFileName($FilePath)
+    $fileName = [System.IO.Path]::GetFileName($DisplayName)
     if ($fileName -match 'top-folders' -or $fileName -match 'largest-files') { $partial = $true }
-    if ($rows.Count -gt 0) {
-        $sample = $rows[0]
-        $sizeMb = Get-Prop $sample @('SizeMB', 'sizeMB')
-        $logical = Get-Prop $sample @('logicalBytes', 'LogicalBytes', 'Size', 'size')
-        if ($sizeMb -ne '' -and $logical -eq '') { $kind = 'file' }
-        if ($fileName -match 'largest-files') { $kind = 'file' }
-    }
-    foreach ($row in $rows) {
-        $path = Get-Prop $row @('path', 'Path')
-        if ([string]::IsNullOrWhiteSpace($path)) { continue }
-        $key = Get-PathKey $path
-        if ([string]::IsNullOrEmpty($key)) { continue }
-        $name = Get-Prop $row @('name', 'Name')
-        if ([string]::IsNullOrWhiteSpace($name)) { $name = [System.IO.Path]::GetFileName($path.Replace('/', '\')) }
-        $bytes = [int64]0
-        $logicalText = Get-Prop $row @('logicalBytes', 'LogicalBytes', 'Size', 'size')
-        if ($logicalText -ne '') {
-            $bytes = Convert-ToInt64 $logicalText
-        } else {
-            $mbText = Get-Prop $row @('SizeMB', 'sizeMB')
-            $mb = 0.0
-            [void][double]::TryParse($mbText, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$mb)
-            $bytes = [int64][Math]::Round($mb * 1MB)
+    if ($fileName -match 'largest-files') { $kind = 'file' }
+    $count = 0
+    $depthTotal = [int64]0
+    $fileTotal = [int64]0
+    $sawDepth = $false
+    $parser = $null
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        $parser = New-Object Microsoft.VisualBasic.FileIO.TextFieldParser($FilePath)
+        $parser.TextFieldType = [Microsoft.VisualBasic.FileIO.FieldType]::Delimited
+        $parser.SetDelimiters(',')
+        $parser.HasFieldsEnclosedInQuotes = $true
+        $parser.TrimWhiteSpace = $false
+        $headers = $parser.ReadFields()
+        if ($null -eq $headers) { throw "Empty snapshot: $DisplayName" }
+        if ($headers.Count -gt 0 -and -not [string]::IsNullOrEmpty($headers[0])) {
+            $headers[0] = $headers[0].TrimStart([char]0xFEFF)
         }
-        $map[$key] = [PSCustomObject]@{
-            path         = $path
-            name         = $name
-            logicalBytes = $bytes
+        $pathIndex = Find-Column $headers @('path', 'Path')
+        $nameIndex = Find-Column $headers @('name', 'Name')
+        $byteIndex = Find-Column $headers @('logicalBytes', 'LogicalBytes', 'Size', 'size')
+        $mbIndex = Find-Column $headers @('SizeMB', 'sizeMB')
+        $depthIndex = Find-Column $headers @('depth', 'Depth')
+        if ($pathIndex -lt 0) { throw "No path column in $DisplayName" }
+        if ($byteIndex -lt 0 -and $mbIndex -ge 0) { $kind = 'file' }
+        while (-not $parser.EndOfData) {
+            $fields = $parser.ReadFields()
+            if ($null -eq $fields) { continue }
+            $count++
+            if ((-not $Quiet) -and ($count % 20000 -eq 0)) { Write-Note ("  {0} rows" -f $count) }
+            if ($pathIndex -ge $fields.Count) { continue }
+            $path = $fields[$pathIndex]
+            if ([string]::IsNullOrWhiteSpace($path)) { continue }
+            $key = Get-PathKey $path
+            if ([string]::IsNullOrEmpty($key)) { continue }
+            $name = ''
+            if ($nameIndex -ge 0 -and $nameIndex -lt $fields.Count) { $name = $fields[$nameIndex] }
+            if ([string]::IsNullOrWhiteSpace($name)) { $name = [System.IO.Path]::GetFileName($path.Replace('/', '\')) }
+            $bytes = [int64]0
+            if ($byteIndex -ge 0 -and $byteIndex -lt $fields.Count -and -not [string]::IsNullOrWhiteSpace($fields[$byteIndex])) {
+                $bytes = Convert-ToInt64 $fields[$byteIndex]
+            } elseif ($mbIndex -ge 0 -and $mbIndex -lt $fields.Count) {
+                $mb = 0.0
+                [void][double]::TryParse($fields[$mbIndex], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$mb)
+                $bytes = [int64][Math]::Round($mb * 1MB)
+            }
+            if ($kind -eq 'file') { $fileTotal += $bytes }
+            elseif ($depthIndex -ge 0 -and $depthIndex -lt $fields.Count) {
+                $sawDepth = $true
+                if ($fields[$depthIndex] -eq '0') { $depthTotal += $bytes }
+            }
+            $map[$key] = [PSCustomObject]@{
+                path         = $path
+                name         = $name
+                logicalBytes = $bytes
+            }
         }
+    } finally {
+        if ($null -ne $parser) { $parser.Close() }
     }
     $total = [int64]0
-    if ($kind -eq 'file') {
-        foreach ($item in $map.Values) { $total += [int64]$item.logicalBytes }
-    } else {
-        $total = Get-RootBytes $map
-    }
+    if ($kind -eq 'file') { $total = $fileTotal }
+    elseif ($sawDepth) { $total = $depthTotal }
+    else { $total = Get-RootBytes $map }
+    if (-not $Quiet) { Write-Note ("Loaded {0} rows from {1}. Total {2}." -f $map.Count, $fileName, (Format-Byte $total)) }
     $stamp = Get-StampKey $FilePath
+    if ($DisplayName -ne [System.IO.Path]::GetFileName($FilePath)) { $stamp = Get-StampKey $DisplayName }
     return [PSCustomObject]@{
-        File       = (Resolve-Path -LiteralPath $FilePath).Path
-        Label      = $fileName
+        File       = $FilePath
+        Label      = [System.IO.Path]::GetFileName($DisplayName)
         When       = (Format-Stamp $stamp)
         Stamp      = $stamp
         Kind       = $kind
@@ -216,6 +255,7 @@ function Read-CsvSnapshot([string]$FilePath) {
 }
 
 function Read-JsonSnapshot([string]$FilePath) {
+    Write-Note ("Reading {0}" -f $FilePath)
     $raw = [System.IO.File]::ReadAllText($FilePath)
     $doc = $raw | ConvertFrom-Json
     $rows = @()
@@ -226,7 +266,7 @@ function Read-JsonSnapshot([string]$FilePath) {
     $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('disk-usage-compare-' + [guid]::NewGuid().ToString('n') + '.csv')
     try {
         $rows | Export-Csv -LiteralPath $temp -NoTypeInformation -Encoding UTF8
-        $snap = Read-CsvSnapshot $temp
+        $snap = Read-CsvSnapshot $temp $FilePath -Quiet
     } finally {
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
     }
@@ -408,6 +448,7 @@ function Convert-Step($Step) {
 function Write-CompareSet($Snaps, [string]$Prefix, [string]$Heading) {
     $ordered = @($Snaps | Sort-Object Stamp)
     if ($ordered.Count -lt 2) { throw "Need at least two $Prefix snapshots." }
+    Write-Note ("Comparing {0} snapshots" -f $ordered.Count)
     $kinds = @($ordered | Select-Object -ExpandProperty Kind -Unique)
     if ($kinds.Count -ne 1) { throw 'Do not mix folder snapshots and file snapshots in one compare.' }
     $steps = New-Object System.Collections.Generic.List[object]
@@ -474,6 +515,17 @@ $script:LogWriter = New-Object System.IO.StreamWriter ((Join-Path $OutDir 'compa
 $script:LogWriter.AutoFlush = $true
 
 try {
+    Write-Note 'Compare started.'
+    $flat = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($Snapshot)) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        foreach ($part in ($item -split ',')) {
+            $part = $part.Trim().Trim('"').Trim("'")
+            if (-not [string]::IsNullOrWhiteSpace($part)) { [void]$flat.Add($part) }
+        }
+    }
+    if ($flat.Count -eq 0) { throw 'Pass at least two snapshot files, or a folder that contains them.' }
+    $Snapshot = $flat.ToArray()
     $explicit = $false
     foreach ($item in $Snapshot) {
         if (-not (Test-Path -LiteralPath $item)) { throw "Path not found: $item" }
